@@ -612,21 +612,24 @@ app.post('/api/transactions/verify-pending', async (_req, res) => {
   const state = loadState();
   let updatedCount = 0;
 
-  for (const tx of state.transactions) {
-    if (tx.status === 'PENDING') {
-      const receipt = await fetchSepoliaReceipt(tx.txHash);
-      if (receipt.confirmed || receipt.failed) {
-        tx.status = receipt.confirmed ? 'CONFIRMED' : 'FAILED';
-        tx.blockNumber = receipt.blockNumber;
-        tx.confirmedAt = receipt.confirmed ? new Date().toISOString() : null;
-        tx.errorMessage = receipt.failed ? 'Transaction reverted on Sepolia.' : null;
-        const dist = state.distributions.find((d) => d.id === tx.distributionVersionId);
-        if (dist) {
-          applyTransactionConfirmationToDistribution(dist, tx);
-        }
-        updatedCount += 1;
-      }
-    }
+  // Bound concurrent RPC requests: much faster than serial checks without flooding Sepolia.
+  const pendingTransactions = state.transactions.filter((tx) => tx.status === 'PENDING');
+  const receiptResults = await Promise.all(
+    pendingTransactions.map(async (tx) => ({ tx, receipt: await fetchSepoliaReceipt(tx.txHash) }))
+  );
+  const distributionsById = new Map(state.distributions.map((dist) => [dist.id, dist]));
+
+  for (const { tx, receipt } of receiptResults) {
+    if (!receipt.confirmed && !receipt.failed) continue;
+
+    tx.status = receipt.confirmed ? 'CONFIRMED' : 'FAILED';
+    tx.blockNumber = receipt.blockNumber;
+    tx.confirmedAt = receipt.confirmed ? new Date().toISOString() : null;
+    tx.errorMessage = receipt.failed ? 'Transaction reverted on Sepolia.' : null;
+
+    const dist = distributionsById.get(tx.distributionVersionId);
+    if (dist) applyTransactionConfirmationToDistribution(dist, tx);
+    updatedCount += 1;
   }
 
   if (updatedCount > 0) {
